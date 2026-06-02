@@ -1,0 +1,6 @@
+.claude
+.zed
+*.gem
+.ruby-lsp/
+.DS_Store
+coverage/

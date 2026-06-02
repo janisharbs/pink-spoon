@@ -1,0 +1,37 @@
+PATH
+  remote: .
+  specs:
+    pink_spoon (0.1.0)
+      prism (>= 0.24)
+      ruby-lsp (>= 0.22)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    language_server-protocol (3.17.0.5)
+    logger (1.7.0)
+    minitest (5.27.0)
+    minitest-focus (1.4.1)
+      minitest (> 5.0)
+    prism (1.9.0)
+    rbs (4.0.2)
+      logger
+      prism (>= 1.6.0)
+      tsort
+    ruby-lsp (0.26.9)
+      language_server-protocol (~> 3.17.0)
+      prism (>= 1.2, < 2.0)
+      rbs (>= 3, < 5)
+    tsort (0.2.0)
+
+PLATFORMS
+  arm64-darwin-25
+  ruby
+
+DEPENDENCIES
+  minitest (~> 5.0)
+  minitest-focus
+  pink_spoon!
+
+BUNDLED WITH
+   2.6.9
