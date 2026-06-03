@@ -14,14 +14,16 @@ module PinkSpoon
   # though the method is defined on Hesiod::Gauge (which Hesiod extends).
   class RbiIndex
     def initialize(root_path)
-      @root_path = root_path
-      @sigs      = Hash.new { |h, k| h[k] = {} }
-      @types     = Hash.new { |h, k| h[k] = {} }
-      @defs      = Hash.new { |h, k| h[k] = {} }
-      @sources   = Hash.new { |h, k| h[k] = {} }
-      @locations = Hash.new { |h, k| h[k] = {} }
-      @mixins    = Hash.new { |h, k| h[k] = [] }
-      @params    = Hash.new { |h, k| h[k] = {} }
+      @root_path       = root_path
+      @sigs            = Hash.new { |h, k| h[k] = {} }
+      @types           = Hash.new { |h, k| h[k] = {} }
+      @defs            = Hash.new { |h, k| h[k] = {} }
+      @sources         = Hash.new { |h, k| h[k] = {} }
+      @locations       = Hash.new { |h, k| h[k] = {} }
+      @mixins          = Hash.new { |h, k| h[k] = [] }
+      @params          = Hash.new { |h, k| h[k] = {} }
+      @const_locations     = {}
+      @const_resolve_cache = {}
       build
     end
 
@@ -109,6 +111,20 @@ module PinkSpoon
       @mixins[normalise(type)].dup
     end
 
+    # Returns { file:, line: } pointing at the real gem source for a constant,
+    # resolved from the "# source://" comment in the RBI file, or nil.
+    # Resolution is deferred to call time and nil results are not cached so
+    # transient Bundler state changes don't permanently break lookups.
+    def const_source_for(type)
+      raw = @const_locations[normalise(type)]
+      return nil unless raw
+      cached = @const_resolve_cache[raw]
+      return cached if cached
+      loc = resolve_source_uri(raw)
+      @const_resolve_cache[raw] = loc if loc
+      loc
+    end
+
     # Returns { param_name => type_string } for type#method, or nil.
     # Follows the mixin chain.
     def params_for(type, method_name, _seen = [])
@@ -186,6 +202,44 @@ module PinkSpoon
       visitor.mixins.each do |type, mixin_list|
         @mixins[normalise(type)].concat(mixin_list.map { normalise(_1) }).uniq!
       end
+
+      visitor.const_sources.each do |type, raw_uri|
+        @const_locations[normalise(type)] = raw_uri
+      end
+    end
+
+    # Parses "# source://gem-name//lib/path/to/file.rb#42" and resolves
+    # the gem name to a real file path.
+    #
+    # Primary: scan $LOAD_PATH for entries containing /gems/<gem-name>-<version>/.
+    # $LOAD_PATH is fixed at process start and unaffected by Bundler state changes
+    # that ruby-lsp triggers during its indexing phase.
+    #
+    # Fallback: scan Gem.path directories (covers cases where the gem's lib dir
+    # is not explicitly on the load path).
+    def resolve_source_uri(comment)
+      m = comment.match(%r{source://([^/]+)//(.+?)#(\d+)})
+      return nil unless m
+      gem_name, rel_path, line = m[1], m[2], m[3].to_i
+      lp_pattern = %r{/gems/(#{Regexp.escape(gem_name)}-[^/]+)/}
+
+      $LOAD_PATH.each do |lp|
+        next unless (lm = lp.match(lp_pattern))
+        gem_dir = lp[0, lp.index(lm[0]) + lm[0].length - 1]
+        file = File.join(gem_dir, rel_path)
+        return { file: file, line: line } if File.exist?(file)
+      end
+
+      Gem.path.each do |gem_base|
+        Dir.glob("#{gem_base}/gems/#{gem_name}-*/").sort.reverse.each do |gem_dir|
+          file = File.join(gem_dir, rel_path)
+          return { file: file, line: line } if File.exist?(file)
+        end
+      end
+
+      nil
+    rescue
+      nil
     end
 
     def normalise(type)
@@ -198,25 +252,31 @@ module PinkSpoon
     #   - extend/include calls (mixins)
     # ------------------------------------------------------------------
     class RbiVisitor < Prism::Visitor
-      attr_reader :entries, :mixins
+      attr_reader :entries, :mixins, :const_sources
 
       def initialize(comment_map = {})
-        @entries     = []
-        @mixins      = Hash.new { |h, k| h[k] = [] }
-        @scope       = []
-        @pending_sig = nil
-        @comment_map = comment_map
+        @entries       = []
+        @mixins        = Hash.new { |h, k| h[k] = [] }
+        @const_sources = {}
+        @scope         = []
+        @pending_sig   = nil
+        @comment_map   = comment_map
       end
 
       def visit_module_node(node)
-        push_scope(node.constant_path) { super }
+        source_comment = source_comment_at(node.location.start_line)
+        push_scope(node.constant_path) do
+          @const_sources[@scope.join("::")] = source_comment if source_comment
+          super
+        end
       end
 
       def visit_class_node(node)
+        source_comment = source_comment_at(node.location.start_line)
         push_scope(node.constant_path) do
-          # Record superclass as a parent so method lookups walk the chain.
+          type = @scope.join("::")
+          @const_sources[type] = source_comment if source_comment
           if node.superclass
-            type   = @scope.join("::")
             parent = const_path_to_string(node.superclass).delete_prefix("::")
             @mixins[type] << parent unless @mixins[type].include?(parent)
           end
@@ -262,6 +322,11 @@ module PinkSpoon
       end
 
       private
+
+      def source_comment_at(start_line)
+        c = @comment_map[start_line - 1]
+        c if c&.include?("source://")
+      end
 
       def record_mixins(call_node)
         type = @scope.join("::")

@@ -139,4 +139,31 @@ class TestRbiIndex < Minitest::Test
     assert_includes types, "Prometheus::Client::Gauge"
     assert_includes types, "Prometheus::Client::Measurable"
   end
+
+  def test_const_source_for_resolves_source_uri
+    # Write an RBI with a source:// comment before a module declaration.
+    # We point it at minitest, which is always available in this test env.
+    spec = Gem::Specification.find_all_by_name("minitest").first
+    skip "minitest gem source not installed" unless spec
+
+    target_file = File.join(spec.gem_dir, "lib", "minitest.rb")
+    skip "minitest source file not found" unless File.exist?(target_file)
+
+    rbi_dir = File.join(@dir, "sorbet", "rbi", "gems")
+    File.write(File.join(rbi_dir, "minitest_source.rbi"), <<~RBI)
+      # source://minitest//lib/minitest.rb#1
+      module Minitest
+      end
+    RBI
+
+    index = PinkSpoon::RbiIndex.new(@dir)
+    loc   = index.const_source_for("Minitest")
+    refute_nil loc, "expected a resolved source location"
+    assert_equal target_file, loc[:file]
+    assert_equal 1, loc[:line]
+  end
+
+  def test_const_source_for_unknown_returns_nil
+    assert_nil @index.const_source_for("No::Such::Constant")
+  end
 end

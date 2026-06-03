@@ -1,7 +1,7 @@
 PATH
   remote: .
   specs:
-    pink_spoon (0.1.0)
+    pink_spoon (0.1.2)
       prism (>= 0.24)
       ruby-lsp (>= 0.22)
 

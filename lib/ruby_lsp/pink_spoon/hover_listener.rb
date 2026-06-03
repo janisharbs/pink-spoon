@@ -23,6 +23,7 @@ module RubyLsp
           :on_constant_read_node_enter,
           :on_constant_path_node_enter,
           :on_instance_variable_read_node_enter,
+          :on_local_variable_read_node_enter,
         )
       end
 
@@ -71,6 +72,27 @@ module RubyLsp
         @response_builder.push(content, category: :documentation)
       end
 
+      def on_local_variable_read_node_enter(node)
+        return unless node.equal?(@node_context.node)
+
+        nesting = @node_context.instance_variable_get(:@nesting_nodes)
+        program = nesting&.find { |n| n.is_a?(Prism::ProgramNode) }
+        return unless program
+
+        finder = LocalVarKindFinder.new(node.name.to_s, node.location.start_line)
+        finder.visit(program)
+        return unless finder.kind
+
+        label = case finder.kind
+                when :method_param then "parameter"
+                when :block_param  then "block parameter"
+                else                    "local variable"
+                end
+        @response_builder.push("**`#{node.name}`** — *#{label}*", category: :documentation)
+      rescue
+        nil
+      end
+
       private
 
       def serve_constant_hover(type)
@@ -88,6 +110,65 @@ module RubyLsp
         return doc unless rbi
 
         "#{rbi}\n\n---\n\n#{doc}"
+      end
+    end
+
+    # Determines whether a local variable is a method parameter, block
+    # parameter, or a plain local variable assignment.
+    class LocalVarKindFinder < Prism::Visitor
+      def initialize(var_name, before_line)
+        @var_name    = var_name
+        @before_line = before_line
+        @candidates  = []
+        @context     = []
+      end
+
+      def kind
+        @candidates.last&.last
+      end
+
+      def visit_def_node(node)
+        @context.push(:method)
+        super
+        @context.pop
+      end
+
+      def visit_block_node(node)
+        @context.push(:block)
+        super
+        @context.pop
+      end
+
+      def visit_lambda_node(node)
+        @context.push(:block)
+        super
+        @context.pop
+      end
+
+      def visit_local_variable_write_node(node)          = record(node, :local_var) || super
+      def visit_local_variable_operator_write_node(node) = record(node, :local_var) || super
+      def visit_local_variable_or_write_node(node)       = record(node, :local_var) || super
+      def visit_local_variable_and_write_node(node)      = record(node, :local_var) || super
+
+      def visit_required_parameter_node(node)         = record_param(node) || super
+      def visit_optional_parameter_node(node)         = record_param(node) || super
+      def visit_rest_parameter_node(node)             = record_param(node) || super
+      def visit_keyword_rest_parameter_node(node)     = record_param(node) || super
+      def visit_block_parameter_node(node)            = record_param(node) || super
+      def visit_required_keyword_parameter_node(node) = record_param(node) || super
+      def visit_optional_keyword_parameter_node(node) = record_param(node) || super
+
+      private
+
+      def record_param(node)
+        kind = @context.last == :block ? :block_param : :method_param
+        record(node, kind)
+      end
+
+      def record(node, kind)
+        return unless node.name.to_s == @var_name
+        line_no = node.location.start_line
+        @candidates << [line_no, kind] if line_no <= @before_line
       end
     end
   end

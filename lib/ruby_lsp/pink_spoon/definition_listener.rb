@@ -41,11 +41,14 @@ module RubyLsp
           source_location(resolved) || rbi_location(resolved)
         end
 
-        # Bare call (no explicit receiver): try two more strategies.
+        # Bare call (no explicit receiver): current file first, then nesting.
+        # Checking the current file first avoids the project-wide scan in
+        # nesting_location picking up a same-named method in a different file
+        # (e.g. alphabetically earlier au/.../download.rb vs gb/.../download.rb).
         if location.nil? && node.receiver.nil?
           method_name = node.name.to_s
-          location    = nesting_location(method_name, nesting) ||
-                        current_file_location(method_name)
+          location    = current_file_location(method_name) ||
+                        nesting_location(method_name, nesting)
         end
 
         # Fallback: ruby-lsp resolves LocalVariableReadNode receivers up to the
@@ -150,6 +153,27 @@ module RubyLsp
         nil
       end
 
+      # Handles go-to-definition for real local variables (entry = ..., |entry|, etc).
+      def on_local_variable_read_node_enter(node)
+        return unless node.equal?(@node_context.node)
+
+        file = @uri.to_s.delete_prefix("file://")
+        return unless file && File.exist?(file)
+
+        var_name  = node.name.to_s
+        read_line = node.location.start_line
+
+        result = Prism.parse_file(file)
+        finder = LocalVariableDefinitionFinder.new(var_name, read_line)
+        finder.visit(result.value)
+        line = finder.line
+        return unless line
+
+        push_location(file, line)
+      rescue
+        nil
+      end
+
       private
 
       def navigate_super(node)
@@ -209,7 +233,8 @@ module RubyLsp
       end
 
       def goto_constant(type)
-        location = @doc_extractor&.find_constant_source(type)
+        location = @rbi_index.const_source_for(type)
+        location ||= @doc_extractor&.find_constant_source(type)
         return unless location
         push_location(location[:file], location[:line])
       end
@@ -238,27 +263,6 @@ module RubyLsp
         rbi_location(resolved) || source_location(resolved)
       end
 
-      # Handles go-to-definition for real local variables (entry = ..., |entry|, etc).
-      def on_local_variable_read_node_enter(node)
-        return unless node.equal?(@node_context.node)
-
-        file = @uri.to_s.delete_prefix("file://")
-        return unless file && File.exist?(file)
-
-        var_name  = node.name.to_s
-        read_line = node.location.start_line
-
-        result = Prism.parse_file(file)
-        finder = LocalVariableDefinitionFinder.new(var_name, read_line)
-        finder.visit(result.value)
-        line = finder.line
-        return unless line
-
-        push_location(file, line)
-      rescue
-        nil
-      end
-
       # Last resort: scan the file the user is currently editing.
       # Matches def, let(:name), let!(:name), subject(:name), subject!(:name).
       def current_file_location(method_name)
@@ -280,13 +284,26 @@ module RubyLsp
       end
 
       def push_location(file, line)
+        target_uri = "file://#{file}"
+
+        begin
+          existing = @response_builder.response
+          return if existing.any? do |item|
+            (item.respond_to?(:target_uri) ? item.target_uri : item.uri) == target_uri
+          end
+        rescue
+          # Can't inspect existing results — proceed with the push
+        end
+
         line_lsp = line - 1
-        @response_builder << Interface::Location.new(
-          uri:   "file://#{file}",
-          range: Interface::Range.new(
-            start: Interface::Position.new(line: line_lsp, character: 0),
-            end:   Interface::Position.new(line: line_lsp, character: 0),
-          ),
+        range = Interface::Range.new(
+          start: Interface::Position.new(line: line_lsp, character: 0),
+          end:   Interface::Position.new(line: line_lsp, character: 0),
+        )
+        @response_builder << Interface::LocationLink.new(
+          target_uri:             target_uri,
+          target_range:           range,
+          target_selection_range: range,
         )
       end
 
@@ -332,6 +349,16 @@ module RubyLsp
         end
 
         def visit_optional_parameter_node(node)
+          record(node)
+          super
+        end
+
+        def visit_rest_parameter_node(node)
+          record(node)
+          super
+        end
+
+        def visit_keyword_rest_parameter_node(node)
           record(node)
           super
         end
