@@ -32,7 +32,7 @@ module PinkSpoon
           end
         end
 
-        %w[lib app].each do |subdir|
+        %w[lib app spec test].each do |subdir|
           dir = File.join(@root_path, subdir)
           next unless File.directory?(dir)
           Dir.glob("#{dir}/**/*.rb").sort.each do |file|
@@ -126,17 +126,45 @@ module PinkSpoon
         end
       end
 
-      # Fall back to project source (lib/, app/).
-      %w[lib app].each do |subdir|
+      # For project files: try the conventional Zeitwerk path first so that a
+      # fully-qualified type like Acme::Billing::Worker resolves directly to
+      # lib/acme/billing/worker.rb rather than returning the first alphabetical
+      # match from a glob (which may be an unrelated class with the same name).
+      %w[lib app spec test].each do |subdir|
         dir = File.join(@root_path, subdir)
         next unless File.directory?(dir)
-        Dir.glob("#{dir}/**/*.rb").sort.each do |file|
-          line = first_line_matching(file, pattern)
-          return { file: file, line: line } if line
+
+        if parts.size > 1
+          candidate = File.join(dir, *parts.map { |p| underscore(p) }) + ".rb"
+          if File.exist?(candidate)
+            line = first_line_matching(candidate, pattern)
+            return { file: candidate, line: line || 1 } if line
+          end
+          # Glob fallback: require the file path to contain the full
+          # intermediate namespace so that lib/nexus/au/.../download.rb is
+          # not returned when looking for Nexus::Gb::Bacs::Form3::Retrievals::Download.
+          # Also accepts a single-file namespace (lib/my_gem.rb for MyGem::Foo).
+          intermediate = parts[0..-2].map { |p| underscore(p) }.join("/")
+          Dir.glob("#{dir}/**/*.rb").sort.each do |file|
+            next unless file.include?("/#{intermediate}/") || file.end_with?("/#{intermediate}.rb")
+            line = first_line_matching(file, pattern)
+            return { file: file, line: line } if line
+          end
+        else
+          Dir.glob("#{dir}/**/*.rb").sort.each do |file|
+            line = first_line_matching(file, pattern)
+            return { file: file, line: line } if line
+          end
         end
       end
 
       nil
+    end
+
+    def underscore(str)
+      str.gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2')
+         .gsub(/([a-z\d])([A-Z])/, '\1_\2')
+         .downcase
     end
 
     def first_line_matching(file, pattern)
@@ -165,7 +193,7 @@ module PinkSpoon
       end
 
       # Fall back to project source (lib/, app/) for project-defined methods.
-      %w[lib app].each do |subdir|
+      %w[lib app spec test].each do |subdir|
         dir = File.join(@root_path, subdir)
         next unless File.directory?(dir)
         Dir.glob("#{dir}/**/*.rb").sort.each do |file|

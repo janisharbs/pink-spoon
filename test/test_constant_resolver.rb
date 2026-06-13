@@ -10,17 +10,17 @@ require "pink_spoon/constant_resolver"
 
 class TestConstantResolver < Minitest::Test
   # Simulates a project where:
-  #   GAUGE = Hesiod.register_gauge(...).freeze
+  #   GAUGE = Logger.register_gauge(...).freeze
   # and the RBI index knows:
-  #   Hesiod#register_gauge → returns(::Prometheus::Client::Gauge)
+  #   Logger#register_gauge → returns(::Prometheus::Client::Gauge)
   def setup
     @dir = Dir.mktmpdir
 
     # Write an RBI file
     rbi_dir = File.join(@dir, "sorbet", "rbi", "gems")
     FileUtils.mkdir_p(rbi_dir)
-    File.write(File.join(rbi_dir, "hesiod.rbi"), <<~RBI)
-      module Hesiod
+    File.write(File.join(rbi_dir, "Logger.rbi"), <<~RBI)
+      module Logger
         sig { returns(::Prometheus::Client::Gauge) }
         def self.register_gauge(name, docstring, labels:); end
       end
@@ -32,7 +32,7 @@ class TestConstantResolver < Minitest::Test
     # Write a source file to resolve against
     @source_file = File.join(@dir, "gauge_usage.rb")
     File.write(@source_file, <<~RUBY)
-      GAUGE = Hesiod.register_gauge("http_requests", "Total requests", labels: [:status]).freeze
+      GAUGE = Logger.register_gauge("http_requests", "Total requests", labels: [:status]).freeze
 
       def record(status)
         GAUGE.init_label_set(status: status)
@@ -46,7 +46,7 @@ class TestConstantResolver < Minitest::Test
 
   # Cursor on `init_label_set` — line 3 (0-based), somewhere in the method name.
   # The call is: GAUGE.init_label_set(...)
-  # GAUGE resolves via RBI chain: Hesiod.register_gauge → Gauge, .freeze → passthrough → Gauge
+  # GAUGE resolves via RBI chain: Logger.register_gauge → Gauge, .freeze → passthrough → Gauge
   def test_resolves_chained_constant_to_type
     # Line 3 (0-based) = "  GAUGE.init_label_set(status: status)"
     # Col 8 = inside "init_label_set"
@@ -66,5 +66,42 @@ class TestConstantResolver < Minitest::Test
   def test_returns_nil_for_missing_file
     result = @resolver.resolve_at("/no/such/file.rb", 0, 0)
     assert_nil result
+  end
+
+  def test_described_class_new_resolves_to_described_type
+    spec_file = File.join(@dir, "my_spec.rb")
+    File.write(spec_file, <<~RUBY)
+      RSpec.describe MyClass do
+        let(:instance) { described_class.new }
+
+        it "works" do
+          instance.some_method
+        end
+      end
+    RUBY
+
+    # Line: "  let(:instance) { described_class.new }"
+    # described_class span ends at col 34; col 35 is the 'n' in "new"
+    result = @resolver.resolve_at(spec_file, 1, 35)
+    assert result, "expected described_class.new to resolve"
+    assert_equal "MyClass", result[:type]
+    assert_equal "new",     result[:method]
+  end
+
+  def test_described_class_in_returns_constant_name
+    program = Prism.parse(<<~RUBY).value
+      RSpec.describe SomeService do
+        it "does something" do
+        end
+      end
+    RUBY
+
+    result = @resolver.described_class_in(program)
+    assert_equal "SomeService", result
+  end
+
+  def test_described_class_in_returns_nil_when_no_describe
+    program = Prism.parse("x = 1").value
+    assert_nil @resolver.described_class_in(program)
   end
 end

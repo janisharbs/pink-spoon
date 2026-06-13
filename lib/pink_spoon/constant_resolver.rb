@@ -28,6 +28,7 @@ module PinkSpoon
       include_context include_examples include_shared_examples_for
       shared_examples shared_context shared_examples_for
       aggregate_failures
+      described_class
     ].freeze
 
     RSPEC_MODULE_METHODS = %w[describe shared_examples shared_context shared_examples_for].freeze
@@ -67,6 +68,22 @@ module PinkSpoon
     ensure
       @_call_line = nil
       @_nesting   = nil
+    end
+
+    # Returns the inferred type of a local variable (including block params), or nil.
+    # Used by hover to show type info alongside the "block parameter" label.
+    def infer_variable_type(var_name, program_node, nesting = nil)
+      @_nesting = nesting
+      find_local_var_type(var_name, program_node, nil)
+    rescue
+      nil
+    ensure
+      @_nesting = nil
+    end
+
+    # Returns the class name passed to the outermost describe(MyClass) block, or nil.
+    def described_class_in(program_node)
+      find_described_class(program_node)
     end
 
     # Public entry point for completion: returns the type string of a receiver node.
@@ -162,6 +179,22 @@ module PinkSpoon
         return nil if _seen.include?(guard)
         find_ivar_type(ivar, ast, source, _seen + [guard])
       when Prism::CallNode
+        # described_class → the class passed to the outermost describe(MyClass)
+        if receiver.name == :described_class && receiver.receiver.nil?
+          return find_described_class(ast)
+        end
+        # Bare call used as a receiver (e.g. have_been_made.once).
+        # Try ExampleGroup mixin chain, then a global RBI search so that
+        # WebMock/custom methods work even without an explicit mixin link.
+        if receiver.receiver.nil?
+          rspec_return = follow_chain("RSpec::Core::ExampleGroup", receiver.name.to_s)
+          return rspec_return if rspec_return
+          found_type = @rbi_index.find_type_for_method(receiver.name.to_s)
+          if found_type
+            ret = @rbi_index.return_type_for(found_type, receiver.name.to_s)
+            return ret if ret
+          end
+        end
         # T.must(x) → resolve x
         if receiver.name == :must && t_module?(receiver.receiver)
           arg = receiver.arguments&.arguments&.first
@@ -253,6 +286,12 @@ module PinkSpoon
       nil
     end
 
+    def find_described_class(ast)
+      finder = DescribedClassFinder.new
+      finder.visit(ast)
+      finder.result
+    end
+
     # ------------------------------------------------------------------
     # Local variable type resolution
     # ------------------------------------------------------------------
@@ -271,16 +310,35 @@ module PinkSpoon
       param_type = find_method_param_type(var_name)
       return param_type if param_type
 
-      # Block parameter: method { |var| } — infer element type from receiver.
+      # Block parameter: method { |var| } — infer type from the enclosing call.
       finder = BlockParamFinder.new(var_name)
       finder.visit(ast)
-      return nil unless finder.enclosing_call&.receiver
+      return nil unless finder.enclosing_call
 
-      call          = finder.enclosing_call
-      receiver_type = resolve_receiver(call.receiver, ast, source, _seen)
+      call        = finder.enclosing_call
+      method_name = call.name.to_s
+
+      receiver_type = if call.receiver
+        resolve_receiver(call.receiver, ast, source, _seen)
+      else
+        # Bare call (e.g. stub_request { |req| }): try ExampleGroup then global.
+        @rbi_index.return_type_for("RSpec::Core::ExampleGroup", method_name) ||
+          begin
+            ft = @rbi_index.find_type_for_method(method_name)
+            ft ? "#{ft}" : nil
+          end
+      end
       return nil unless receiver_type
 
-      method_name = call.name.to_s
+      # Prefer the explicit yield type declared in the sig (yields(SomeType)).
+      yt = @rbi_index.yield_type_for(receiver_type, method_name)
+      # For bare calls that resolved via find_type_for_method, also try that type.
+      if yt.nil? && call.receiver.nil?
+        ft = @rbi_index.find_type_for_method(method_name)
+        yt = @rbi_index.yield_type_for(ft, method_name) if ft
+      end
+      return yt if yt
+
       if ENUMERATION_METHODS.include?(method_name)
         extract_element_type(receiver_type)
       else
@@ -304,10 +362,7 @@ module PinkSpoon
     def find_method_param_type(param_name)
       return nil unless @_call_line && @_nesting
 
-      class_node = @_nesting.reverse.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-      return nil unless class_node
-
-      current_type = class_node.constant_path.slice.delete_prefix("::")
+      current_type = qualified_type_from_nesting(@_nesting)
       method_name  = EnclosingDefFinder.new(@_call_line).find(
         @_nesting.find { |n| n.is_a?(Prism::ProgramNode) }
       )
@@ -316,6 +371,14 @@ module PinkSpoon
       params = @rbi_index.params_for(current_type, method_name)
       raw    = params&.[](param_name)
       raw ? unwrap_sorbet_wrapper(raw) : nil
+    end
+
+    def qualified_type_from_nesting(nesting)
+      return nil unless nesting
+      parts = nesting
+        .select { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
+        .map { |n| n.constant_path.slice.delete_prefix("::") }
+      parts.empty? ? nil : parts.join("::")
     end
 
     def extract_element_type(type_str)
@@ -423,6 +486,23 @@ module PinkSpoon
 
       def visit_local_variable_or_write_node(node)
         @results << node.value if node.name.to_s == @var_name
+        super
+      end
+    end
+
+    # Finds the class constant passed as the first argument to the outermost
+    # describe(MyClass) or RSpec.describe(MyClass) call in the file.
+    class DescribedClassFinder < Prism::Visitor
+      attr_reader :result
+
+      def visit_call_node(node)
+        if node.name == :describe && @result.nil?
+          first = node.arguments&.arguments&.first
+          @result = case first
+                    when Prism::ConstantReadNode then first.name.to_s
+                    when Prism::ConstantPathNode then first.slice.delete_prefix("::")
+                    end
+        end
         super
       end
     end

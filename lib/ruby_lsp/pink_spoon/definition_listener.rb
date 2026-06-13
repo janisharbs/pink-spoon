@@ -41,6 +41,22 @@ module RubyLsp
           source_location(resolved) || rbi_location(resolved)
         end
 
+        # Bare call with no location yet: try RSpec::Core::ExampleGroup.
+        # Handles expect, have_been_made, a_request, stub_request, etc.
+        if location.nil? && node.receiver.nil? && resolved.nil?
+          eg_resolved = { type: "RSpec::Core::ExampleGroup", method: node.name.to_s }
+          location = source_location(eg_resolved) || rbi_location(eg_resolved)
+        end
+
+        # described_class → go to the class passed to describe(MyClass)
+        if location.nil? && node.receiver.nil? && node.name == :described_class
+          described = @resolver.described_class_in(program_node)
+          if described
+            goto_constant(described)
+            return
+          end
+        end
+
         # Bare call (no explicit receiver): current file first, then nesting.
         # Checking the current file first avoids the project-wide scan in
         # nesting_location picking up a same-named method in a different file
@@ -48,7 +64,8 @@ module RubyLsp
         if location.nil? && node.receiver.nil?
           method_name = node.name.to_s
           location    = current_file_location(method_name) ||
-                        nesting_location(method_name, nesting)
+                        nesting_location(method_name, nesting) ||
+                        included_module_location(method_name, program_node)
         end
 
         # Fallback: ruby-lsp resolves LocalVariableReadNode receivers up to the
@@ -97,12 +114,11 @@ module RubyLsp
       def on_def_node_enter(node)
         return unless node.equal?(@node_context.node)
 
-        nesting    = @node_context.instance_variable_get(:@nesting_nodes)
-        class_node = nesting&.reverse&.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-        return unless class_node
+        nesting = @node_context.instance_variable_get(:@nesting_nodes)
+        type    = qualified_type_from_nesting(nesting)
+        return unless type
 
-        type = class_node.constant_path.slice.delete_prefix("::")
-        loc  = source_location({ type: type, method: node.name.to_s })
+        loc = source_location({ type: type, method: node.name.to_s })
         push_location(loc[:file], loc[:line]) if loc
       rescue
         nil
@@ -137,11 +153,10 @@ module RubyLsp
         end
 
         # Not found in current file — walk the parent class chain.
-        nesting    = @node_context.instance_variable_get(:@nesting_nodes)
-        class_node = nesting&.reverse&.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-        return unless class_node
+        nesting      = @node_context.instance_variable_get(:@nesting_nodes)
+        current_type = qualified_type_from_nesting(nesting)
+        return unless current_type
 
-        current_type = class_node.constant_path.slice.delete_prefix("::")
         @rbi_index.mixins_for(current_type).each do |parent_type|
           loc = @doc_extractor&.find_ivar_in_type(parent_type, ivar_name)
           if loc
@@ -181,11 +196,10 @@ module RubyLsp
         program_node = nesting&.find { |n| n.is_a?(Prism::ProgramNode) }
         return unless program_node
 
-        class_node = nesting.reverse.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-        return unless class_node
+        current_type = qualified_type_from_nesting(nesting)
+        return unless current_type
 
-        current_type = class_node.constant_path.slice.delete_prefix("::")
-        method_name  = EnclosingMethodFinder.new(node.location.start_line).find(program_node)
+        method_name = EnclosingMethodFinder.new(node.location.start_line).find(program_node)
         return unless method_name
 
         @rbi_index.mixins_for(current_type).each do |parent_type|
@@ -227,16 +241,80 @@ module RubyLsp
         nil
       end
 
-      def guess_type_from_nesting(nesting)
-        class_node = nesting&.reverse&.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-        class_node&.constant_path&.slice&.delete_prefix("::")
+      # Scans the file AST for include/extend/prepend calls and tries each
+      # module as a source for the method. Covers the case where a method comes
+      # from an included module that isn't in the RBI mixin chain.
+      def included_module_location(method_name, program_node)
+        included_module_names(program_node).each do |mod_name|
+          resolved = { type: mod_name, method: method_name }
+          loc = rbi_location(resolved) || source_location(resolved)
+          return loc if loc
+        end
+        nil
+      rescue
+        nil
       end
 
-      def goto_constant(type)
-        location = @rbi_index.const_source_for(type)
-        location ||= @doc_extractor&.find_constant_source(type)
-        return unless location
-        push_location(location[:file], location[:line])
+      def included_module_names(program_node)
+        names = []
+        collect_includes(program_node, names)
+        names
+      end
+
+      def collect_includes(node, names)
+        return unless node.is_a?(Prism::Node)
+        if node.is_a?(Prism::CallNode) && node.receiver.nil? &&
+           %i[include extend prepend].include?(node.name)
+          node.arguments&.arguments&.each do |arg|
+            name = case arg
+                   when Prism::ConstantReadNode then arg.name.to_s
+                   when Prism::ConstantPathNode then arg.slice.delete_prefix("::")
+                   end
+            names << name if name
+          end
+        end
+        node.child_nodes.compact.each { |child| collect_includes(child, names) }
+      end
+
+      def guess_type_from_nesting(nesting)
+        qualified_type_from_nesting(nesting)
+      end
+
+      def qualified_type_from_nesting(nesting)
+        return nil unless nesting
+        parts = nesting
+          .select { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
+          .map { |n| n.constant_path.slice.delete_prefix("::") }
+        parts.empty? ? nil : parts.join("::")
+      end
+
+      def goto_constant(bare_name)
+        nesting = @node_context.instance_variable_get(:@nesting_nodes)
+
+        lexical_candidates(bare_name, nesting).each do |candidate|
+          location = @rbi_index.const_source_for(candidate)
+          location ||= @doc_extractor&.find_constant_source(candidate)
+          next unless location
+
+          push_location(location[:file], location[:line])
+          return
+        end
+      end
+
+      def lexical_candidates(bare_name, nesting)
+        parts = nesting
+          &.select { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
+          &.map { |n| n.constant_path.slice.delete_prefix("::") }
+
+        return [bare_name] if parts.nil? || parts.empty?
+
+        candidates = []
+        while parts.any?
+          candidates << "#{parts.join("::")}::#{bare_name}"
+          parts.pop
+        end
+        candidates << bare_name
+        candidates
       end
 
       def rbi_location(resolved)
@@ -250,16 +328,10 @@ module RubyLsp
       # Infer the type from the innermost enclosing class/module in the nesting
       # and look the method up in the RBI index or gem source.
       def nesting_location(method_name, nesting)
-        return nil unless nesting
+        type = qualified_type_from_nesting(nesting)
+        return nil unless type
 
-        class_node = nesting.reverse.find do |n|
-          n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode)
-        end
-        return nil unless class_node
-
-        type     = class_node.constant_path.slice.delete_prefix("::")
         resolved = { type: type, method: method_name }
-
         rbi_location(resolved) || source_location(resolved)
       end
 

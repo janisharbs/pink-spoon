@@ -22,8 +22,10 @@ module PinkSpoon
       @locations       = Hash.new { |h, k| h[k] = {} }
       @mixins          = Hash.new { |h, k| h[k] = [] }
       @params          = Hash.new { |h, k| h[k] = {} }
+      @yields              = Hash.new { |h, k| h[k] = {} }
       @const_locations     = {}
       @const_resolve_cache = {}
+      @method_type_cache   = {}
       build
     end
 
@@ -160,6 +162,42 @@ module PinkSpoon
       result
     end
 
+    # Returns the yield type declared in the sig (yields(Type)), or nil.
+    # e.g. for `sig { yields(WebMock::RequestSignature).returns(...) }`
+    # returns "WebMock::RequestSignature".
+    def yield_type_for(type, method_name, _seen = [])
+      t = normalise(type)
+      return nil if _seen.include?(t)
+
+      direct = @yields[t][method_name.to_s]
+      return direct if direct
+
+      @mixins[t].each do |mixin|
+        result = yield_type_for(mixin, method_name, _seen + [t])
+        return result if result
+      end
+
+      nil
+    end
+
+    # Returns the first RBI type that defines +method_name+, scanning all
+    # indexed types. Used as a last resort when mixin-chain lookups fail
+    # (e.g. WebMock methods not wired into RSpec::Core::ExampleGroup).
+    def find_type_for_method(method_name)
+      name = method_name.to_s
+      return @method_type_cache[name] if @method_type_cache.key?(name)
+
+      result = nil
+      @sigs.each { |type, methods| result = type and break if methods.key?(name) }
+      result ||= begin
+        found = nil
+        @defs.each { |type, methods| found = type and break if methods.key?(name) }
+        found
+      end
+      @method_type_cache[name] = result
+      result
+    end
+
     # All known types (for debugging / testing).
     def types = @sigs.keys
 
@@ -196,6 +234,7 @@ module PinkSpoon
         @defs[type][entry[:method]]      = entry[:def_line]
         @params[type][entry[:method]]    = entry[:params] if entry[:params]
         @sources[type][entry[:method]]   = entry[:source] if entry[:source]
+        @yields[type][entry[:method]]    = entry[:yield_type] if entry[:yield_type]
         @locations[type][entry[:method]] = { file: path, line: entry[:line] }
       end
 
@@ -313,6 +352,7 @@ module PinkSpoon
           sig:         sig,
           def_line:    def_line,
           return_type: sig ? extract_return_type(sig) : nil,
+          yield_type:  sig ? extract_yield_type(sig) : nil,
           params:      sig ? extract_params(sig) : {},
           source:      source,
           line:        node.location.start_line,
@@ -359,6 +399,11 @@ module PinkSpoon
       def extract_return_type(sig)
         match = sig.match(/returns\(\s*([\w:]+)\s*\)/)
         match&.[](1)
+      end
+
+      def extract_yield_type(sig)
+        match = sig.match(/yields\(\s*([\w:]+)\s*\)/)
+        match&.[](1)&.delete_prefix("::")
       end
 
       def extract_params(sig)

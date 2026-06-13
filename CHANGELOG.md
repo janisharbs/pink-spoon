@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.3] - 2026-06-08
+
+### Fixed
+
+- **Go-to-def on bare constants now respects Ruby's lexical scope** — clicking a bare constant like `Worker` inside a deeply-nested class (`Acme::Billing::Payments::Processor`) previously queried the RBI index with just `"Worker"`, finding whatever class happened to be indexed under that name. The lookup now walks the enclosing namespace chain from innermost to outermost — trying `Acme::Billing::Payments::Processor::Worker`, then `Acme::Billing::Payments::Worker`, then `Acme::Billing::Worker`, and so on — stopping at the first hit and falling back to the bare name only if nothing is found in any enclosing scope. `DefinitionListener#goto_constant` drives this via a new private `lexical_candidates` helper.
+
+- **`DocExtractor#find_constant_source` no longer picks the wrong file alphabetically** — when the RBI index has no source comment for a class, the extractor fell back to globbing `lib/**/*.rb` and returning the first alphabetical match. For a type like `Acme::Gb::Retrievals::Download`, that meant `lib/acme/au/retrievals/download.rb` was returned instead of `lib/acme/gb/retrievals/download.rb` because `au < gb`. Two changes fix this. First, the extractor now tries the Zeitwerk-conventional path (`lib/<namespace/components/in/snake_case>.rb`) first; for most project files this returns the right result immediately. Second, if the Zeitwerk path is absent, the glob fallback requires the file path to contain the full intermediate namespace directory (`/acme/gb/retrievals/`), so sibling namespaces like `acme/au/` are excluded. Single-file namespaces (`lib/my_gem.rb` for `MyGem::Foo`) are still matched via a path-ends-with check.
+
+- **Hover and go-to-def for methods from included modules** — bare calls like `loggy_event_prefix` (no explicit receiver) now resolve when the method is defined in an `include`d or `extend`ed module. Two changes make this work. First, `qualified_type_from_nesting` builds the fully-qualified class name (`Core::Fintech::ApiClient`) by joining all enclosing module and class nodes, instead of taking only the innermost node's short name — fixing a bug where RBI lookups for nested classes always missed. Second, a new fallback walks the file's AST (already available in the nesting's `ProgramNode`) to collect every `include`/`extend`/`prepend` call, then tries the RBI index and gem source for each module in turn — so methods like `log_file` resolve even when the including class's RBI doesn't record the mixin relationship.
+
+
+### Added
+
+- **`described_class` hover and go-to-def** — hovering `described_class` in an RSpec file now shows `**described_class** → MyClass` (the constant passed to the outermost `describe` block), and go-to-def navigates to that class. `ConstantResolver` adds a `DescribedClassFinder` visitor that locates the `describe(MyClass)` argument. `described_class` is also added to the RSpec receiver allowlist so it appears in completion.
+
+- **`described_class.new(...)` type resolution** — when `described_class` is used as the receiver of `.new` (e.g. inside a `let` block), the resolver now returns the described class as the instance type. This lets hover and completion on the resulting variable work as if the type were written explicitly.
+
+- **WebMock / bare-call hover and go-to-def** — bare calls in specs that aren't in the hard-coded RSpec allowlist (`have_been_made`, `expect`, `a_request`, `stub_request`, etc.) now fall back to looking the method up in `RSpec::Core::ExampleGroup`'s mixin chain, then — if still not found — scanning every indexed RBI type via `RbiIndex#find_type_for_method`. This means hover and go-to-def work for WebMock matchers even when their module is not linked into the ExampleGroup mixin chain.
+
+- **`have_been_made.once` chain resolution** — when a bare spec call is used as a receiver (`have_been_made.once`, `a_request(...).to_return(...)`), the resolver now follows the return type from the global RBI search, so chained method hover and completion work.
+
+- **Block parameter type hover** (`do |req|`) — `on_local_variable_read_node_enter` now calls `ConstantResolver#infer_variable_type` and appends the inferred type to the tooltip when available: `**req** — *block parameter* \`WebMock::RequestSignature\``. Type inference for block params was extended to handle bare calls (no explicit receiver) by trying ExampleGroup then `find_type_for_method`, and to prefer the `yields(SomeType)` annotation in the sig over the element-extraction heuristic.
+
+- **`yields(...)` parsing in RBI index** — `RbiVisitor` now extracts `yields(SomeType)` from sig strings into a new `@yields[type][method]` table. The new `yield_type_for` method walks the mixin chain like `return_type_for`, and `find_type_for_method` provides a global method-to-type reverse lookup with lazy caching.
+
+- **Test helper constant go-to-def** (`Form3TestHelper::Stubs::SUBMIT_TRANSACTION_FILE`) — `DocExtractor` now also searches `spec/` and `test/` directories (alongside `lib/` and `app/`) when looking up constant, method, and ivar locations.
+
 ## [0.1.2] - 2026-06-03
 
 ### Fixed

@@ -141,6 +141,92 @@ class TestDocExtractor < Minitest::Test
     assert_kind_of Integer, loc[:line]
   end
 
+  def test_find_constant_source_glob_fallback_matches_full_intermediate_path
+    # Both files are inside lib/acme/ but in different sub-namespaces.
+    # The glob fallback must match the full intermediate path, not just the
+    # top-level dir, so that acme/au/retrievals/download.rb is not returned
+    # when looking for Acme::Gb::Retrievals::Download.
+    lib = File.join(@dir, "lib")
+
+    FileUtils.mkdir_p(File.join(lib, "acme", "au", "retrievals"))
+    File.write(File.join(lib, "acme", "au", "retrievals", "download.rb"), <<~RUBY)
+      module Acme
+        module Au
+          module Retrievals
+            class Download
+            end
+          end
+        end
+      end
+    RUBY
+
+    FileUtils.mkdir_p(File.join(lib, "acme", "gb", "retrievals"))
+    File.write(File.join(lib, "acme", "gb", "retrievals", "download.rb"), <<~RUBY)
+      module Acme
+        module Gb
+          module Retrievals
+            class Download
+            end
+          end
+        end
+      end
+    RUBY
+
+    loc = @extractor.find_constant_source("Acme::Gb::Retrievals::Download")
+    refute_nil loc
+    assert_match "gb/retrievals/download.rb", loc[:file],
+                 "should resolve to the gb sub-namespace, not the alphabetically-first au sub-namespace"
+  end
+
+  def test_find_constant_source_glob_fallback_respects_namespace
+    # Zeitwerk path lib/acme/worker.rb doesn't exist, so we fall back to glob.
+    # The glob must only scan lib/acme* and not return lib/common/worker.rb.
+    lib = File.join(@dir, "lib")
+
+    FileUtils.mkdir_p(File.join(lib, "common"))
+    File.write(File.join(lib, "common", "worker.rb"), "class Worker; end\n")
+
+    FileUtils.mkdir_p(File.join(lib, "acme"))
+    File.write(File.join(lib, "acme.rb"), "module Acme\n  class Worker; end\nend\n")
+
+    loc = @extractor.find_constant_source("Acme::Worker")
+    refute_nil loc
+    assert_match "acme.rb", loc[:file],
+                 "glob fallback should stay within the acme namespace, not return common/worker.rb"
+  end
+
+  def test_find_constant_source_uses_namespace_to_avoid_wrong_file
+    # Two files both define a class named Worker, but in different namespaces.
+    # Alphabetically, acme/common/worker.rb sorts before acme/billing/payments/worker.rb,
+    # so without namespace-aware resolution the wrong file would win.
+    lib = File.join(@dir, "lib")
+
+    FileUtils.mkdir_p(File.join(lib, "acme", "common"))
+    File.write(File.join(lib, "acme", "common", "worker.rb"), <<~RUBY)
+      module Acme
+        module Common
+          class Worker; end
+        end
+      end
+    RUBY
+
+    FileUtils.mkdir_p(File.join(lib, "acme", "billing", "payments"))
+    File.write(File.join(lib, "acme", "billing", "payments", "worker.rb"), <<~RUBY)
+      module Acme
+        module Billing
+          module Payments
+            class Worker; end
+          end
+        end
+      end
+    RUBY
+
+    loc = @extractor.find_constant_source("Acme::Billing::Payments::Worker")
+    refute_nil loc
+    assert_match "billing/payments/worker.rb", loc[:file],
+                 "should resolve to the correct namespace, not the alphabetically-first match"
+  end
+
   # ----------------------------------------------------------------
   # find_ivar_in_type (location of ivar assignment)
   # ----------------------------------------------------------------

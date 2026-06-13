@@ -40,11 +40,10 @@ module RubyLsp
       def on_instance_variable_read_node_enter(node)
         return unless node.equal?(@node_context.node)
 
-        nesting    = @node_context.instance_variable_get(:@nesting_nodes)
-        class_node = nesting&.reverse&.find { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
-        return unless class_node
+        nesting  = @node_context.instance_variable_get(:@nesting_nodes)
+        type     = qualified_type_from_nesting(nesting)
+        return unless type
 
-        type     = class_node.constant_path.slice.delete_prefix("::")
         accessor = node.name.to_s.delete_prefix("@")
 
         content = @rbi_index.hover_content_for(type, accessor)
@@ -60,11 +59,49 @@ module RubyLsp
         program_node = nesting&.find { |n| n.is_a?(Prism::ProgramNode) }
         return unless program_node
 
+        if node.name == :described_class && node.receiver.nil?
+          described = @resolver.described_class_in(program_node)
+          if described
+            @response_builder.push("**`described_class`** → `#{described}`", category: :documentation)
+            return
+          end
+        end
+
         resolved = @resolver.resolve_from_call(node, program_node)
+
+        if resolved.nil? && node.receiver.nil?
+          type     = qualified_type_from_nesting(nesting)
+          resolved = { type: type, method: node.name.to_s } if type
+        end
+
+        # Bare call with still-unresolved type: try ExampleGroup.
+        # Catches RSpec/WebMock methods (expect, have_been_made, a_request, etc.)
+        # that arrive via globally-included modules not visible in the file AST.
+        if resolved.nil? && node.receiver.nil?
+          resolved = { type: "RSpec::Core::ExampleGroup", method: node.name.to_s }
+        end
+
         return unless resolved
 
         rbi_content = @rbi_index.hover_content_for(resolved[:type], resolved[:method])
         doc_content = @doc_extractor&.extract(resolved[:type], resolved[:method])
+
+        # If the main type chain yielded nothing and this is a bare call, scan the
+        # file AST for include/extend declarations and try each module directly.
+        # This covers methods that come from included modules not in the RBI chain.
+        if rbi_content.nil? && doc_content.nil? && node.receiver.nil?
+          rbi_content, doc_content = hover_from_included_modules(resolved[:method], program_node)
+        end
+
+        # Global fallback: find any RBI type that defines this method.
+        # Handles WebMock/custom methods not wired into the ExampleGroup chain.
+        if rbi_content.nil? && doc_content.nil? && node.receiver.nil?
+          found_type = @rbi_index.find_type_for_method(resolved[:method])
+          if found_type
+            rbi_content = @rbi_index.hover_content_for(found_type, resolved[:method])
+            doc_content = @doc_extractor&.extract(found_type, resolved[:method])
+          end
+        end
 
         content = combine(rbi_content, doc_content)
         return unless content
@@ -88,12 +125,56 @@ module RubyLsp
                 when :block_param  then "block parameter"
                 else                    "local variable"
                 end
-        @response_builder.push("**`#{node.name}`** — *#{label}*", category: :documentation)
+
+        type = @resolver.infer_variable_type(node.name.to_s, program, nesting)
+        text = type ? "**`#{node.name}`** — *#{label}* `#{type}`" \
+                    : "**`#{node.name}`** — *#{label}*"
+        @response_builder.push(text, category: :documentation)
       rescue
         nil
       end
 
       private
+
+      def hover_from_included_modules(method_name, program_node)
+        included_module_names(program_node).each do |mod_name|
+          rbi = @rbi_index.hover_content_for(mod_name, method_name)
+          doc = @doc_extractor&.extract(mod_name, method_name)
+          return [rbi, doc] if rbi || doc
+        end
+        [nil, nil]
+      rescue
+        [nil, nil]
+      end
+
+      def included_module_names(program_node)
+        names = []
+        collect_includes(program_node, names)
+        names
+      end
+
+      def collect_includes(node, names)
+        return unless node.is_a?(Prism::Node)
+        if node.is_a?(Prism::CallNode) && node.receiver.nil? &&
+           %i[include extend prepend].include?(node.name)
+          node.arguments&.arguments&.each do |arg|
+            name = case arg
+                   when Prism::ConstantReadNode then arg.name.to_s
+                   when Prism::ConstantPathNode then arg.slice.delete_prefix("::")
+                   end
+            names << name if name
+          end
+        end
+        node.child_nodes.compact.each { |child| collect_includes(child, names) }
+      end
+
+      def qualified_type_from_nesting(nesting)
+        return nil unless nesting
+        parts = nesting
+          .select { |n| n.is_a?(Prism::ClassNode) || n.is_a?(Prism::ModuleNode) }
+          .map { |n| n.constant_path.slice.delete_prefix("::") }
+        parts.empty? ? nil : parts.join("::")
+      end
 
       def serve_constant_hover(type)
         return unless @doc_extractor
