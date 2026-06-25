@@ -83,7 +83,66 @@ module RubyLsp
 
       def on_constant_read_node_enter(node)
         return unless node.equal?(@node_context.node)
-        goto_constant(node.name.to_s)
+
+        bare_name = node.name.to_s
+        nesting   = @node_context.instance_variable_get(:@nesting_nodes)
+
+        # When the constant is the leading segment of a :: path, look up the full
+        # path first. This prevents a same-named ancestor namespace (e.g.
+        # Routes::Restrictions) from winning over the intended top-level one.
+        if (full_path = leading_constant_path(node))
+          lexical_candidates(full_path, nesting).each do |candidate|
+            file_loc = @rbi_index.const_source_for(candidate)
+            # Reject wrong RBI entries — Tapioca can point to the wrong file.
+            if file_loc && @doc_extractor
+              file_loc = nil unless @doc_extractor.exact_constant_line(file_loc[:file], candidate)
+            end
+            file_loc ||= @doc_extractor&.find_constant_source(candidate)
+            next unless file_loc
+
+            # Right file found via the full path. Navigate to where bare_name is
+            # defined within it (the enclosing module, not the child class).
+            line = @doc_extractor&.exact_constant_line(file_loc[:file], bare_name)
+            # Navigate even when bare_name has no separate declaration
+            # (e.g. `class Restrictions::CreditorRestrictor` with no `module Restrictions`).
+            # The RBI verification above already confirmed this is the right file.
+            push_location(file_loc[:file], line || 1)
+            return
+          end
+        end
+
+        # Successor-filter fallback: read the immediate child from the parent
+        # ConstantPathNode directly. This runs whether or not leading_constant_path
+        # succeeded — the parent is always available from @node_context. Candidate
+        # "Routes::Restrictions" is rejected when "Routes::Restrictions::CreditorRestrictor"
+        # doesn't exist; "Restrictions" is accepted because "Restrictions::CreditorRestrictor" does.
+        path_parent = @node_context.parent
+        if path_parent.is_a?(Prism::ConstantPathNode)
+          suffix = path_parent.child.slice.delete_prefix("::") rescue nil
+          if suffix && !suffix.empty?
+            lexical_candidates(bare_name, nesting).each do |candidate|
+              qualified_child = "#{candidate}::#{suffix}"
+              child_loc = @rbi_index.const_source_for(qualified_child)
+              if child_loc && @doc_extractor
+                child_loc = nil unless @doc_extractor.exact_constant_line(child_loc[:file], qualified_child)
+              end
+              child_loc ||= @doc_extractor&.find_constant_source(qualified_child)
+              next unless child_loc
+
+              location = @rbi_index.const_source_for(candidate)
+              if location && @doc_extractor
+                location = nil unless @doc_extractor.exact_constant_line(location[:file], candidate)
+              end
+              location ||= @doc_extractor&.find_constant_source(candidate)
+              next unless location
+
+              push_location(location[:file], location[:line])
+              return
+            end
+          end
+        end
+
+        goto_constant(bare_name)
       end
 
       def on_constant_path_node_enter(node)
@@ -293,6 +352,15 @@ module RubyLsp
 
         lexical_candidates(bare_name, nesting).each do |candidate|
           location = @rbi_index.const_source_for(candidate)
+
+          # Verify the RBI source comment actually defines this constant.
+          # Tapioca can write a wrong path (e.g. Routes::Restrictions when the
+          # real constant is top-level Restrictions). Reject the RBI result when
+          # the target file does not define the expected fully-qualified name.
+          if location && @doc_extractor
+            location = nil unless @doc_extractor.exact_constant_line(location[:file], candidate)
+          end
+
           location ||= @doc_extractor&.find_constant_source(candidate)
           next unless location
 
@@ -351,6 +419,25 @@ module RubyLsp
         end
 
         nil
+      rescue
+        nil
+      end
+
+      # Returns the full constant path string when +node+ is the leading
+      # constant of a ConstantPathNode (e.g. returns "Restrictions::CreditorRestrictor"
+      # when +node+ is the `Restrictions` ConstantReadNode in that expression).
+      # Returns nil when the constant stands alone (not part of a :: path).
+      #
+      # ruby-lsp sets NodeContext#parent to the immediate AST parent of the cursor
+      # node. For `Restrictions` in `Restrictions::CreditorRestrictor`, that parent
+      # is the ConstantPathNode. We confirm our node is the left-hand side by
+      # checking that the path's own .parent field (Prism's LHS of ::) is our node.
+      def leading_constant_path(node)
+        path_node = @node_context.parent
+        return nil unless path_node.is_a?(Prism::ConstantPathNode)
+        return nil unless path_node.parent.equal?(node)
+
+        path_node.slice.delete_prefix("::")
       rescue
         nil
       end

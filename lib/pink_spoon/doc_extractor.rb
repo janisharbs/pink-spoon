@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "open3"
+
 module PinkSpoon
   # Fetches YARD/RDoc comments from installed gem source files for a given
   # type + method. Handles both regular `def` and DSL-style definitions like
@@ -81,6 +83,22 @@ module PinkSpoon
       nil
     end
 
+    # Returns hover markdown for a known file+line (used as fallback when
+    # find_constant_location cannot locate the constant via gem-hint scanning).
+    def extract_for_location(loc)
+      return nil unless loc
+
+      raw = read_comments(loc[:file], loc[:line])
+      if raw.empty?
+        decl = declaration_line(loc[:file], loc[:line])
+        decl ? "```ruby\n#{decl}\n```" : nil
+      else
+        render(raw)
+      end
+    rescue
+      nil
+    end
+
     # Returns { file: absolute_path, line: integer } or nil.
     def find_source(type, method_name)
       cache_key = "loc:#{type}##{method_name}"
@@ -101,6 +119,8 @@ module PinkSpoon
         if loc
           raw = read_comments(loc[:file], loc[:line])
           raw.empty? ? nil : render(raw)
+        else
+          extract_via_ri(type, method_name)
         end
       end
     rescue
@@ -114,50 +134,72 @@ module PinkSpoon
       name    = parts.last
       hint    = parts.first.to_s.downcase
       escaped = Regexp.escape(name)
+      target  = parts.join("::")
 
-      # Matches class/module definitions AND constant value assignments.
-      # e.g.  class Formatters, module Core, SOME_CONST = "value"
-      pattern = /^\s*(?:(?:class|module)\s+(?:\w+::)*#{escaped}\b|#{escaped}\s*=)/
-
+      # Gem files: fast single-line regex scan.
+      # Gem source is usually well-structured (one class per file, inline namespaces),
+      # so the regex false-positive risk is low and parsing every gem file is too slow.
+      gem_pattern = /^\s*(?:(?:class|module)\s+(?:\w+::)*#{escaped}\b|#{escaped}\s*=)/
       gem_dirs_for(hint).each do |gem_dir|
         Dir.glob("#{gem_dir}/lib/**/*.rb").sort.each do |file|
-          line = first_line_matching(file, pattern)
+          line = first_line_matching(file, gem_pattern)
           return { file: file, line: line } if line
         end
       end
 
-      # For project files: try the conventional Zeitwerk path first so that a
-      # fully-qualified type like Acme::Billing::Worker resolves directly to
-      # lib/acme/billing/worker.rb rather than returning the first alphabetical
-      # match from a glob (which may be an unrelated class with the same name).
+      # Project files: parse with Prism so we track the fully-qualified name.
+      # A regex on individual lines cannot tell whether `module Restrictions` is
+      # top-level or nested inside `module Routes { module Restrictions }` — only
+      # a full parse can distinguish them.
+      prefilter = /\b#{escaped}\b/
+
       %w[lib app spec test].each do |subdir|
         dir = File.join(@root_path, subdir)
         next unless File.directory?(dir)
 
         if parts.size > 1
+          # Zeitwerk conventional path: try the direct file first.
           candidate = File.join(dir, *parts.map { |p| underscore(p) }) + ".rb"
           if File.exist?(candidate)
-            line = first_line_matching(candidate, pattern)
+            line = exact_constant_line(candidate, target)
             return { file: candidate, line: line || 1 } if line
           end
-          # Glob fallback: require the file path to contain the full
-          # intermediate namespace so that lib/nexus/au/.../download.rb is
-          # not returned when looking for Nexus::Gb::Bacs::Form3::Retrievals::Download.
-          # Also accepts a single-file namespace (lib/my_gem.rb for MyGem::Foo).
-          intermediate = parts[0..-2].map { |p| underscore(p) }.join("/")
-          Dir.glob("#{dir}/**/*.rb").sort.each do |file|
-            next unless file.include?("/#{intermediate}/") || file.end_with?("/#{intermediate}.rb")
-            line = first_line_matching(file, pattern)
-            return { file: file, line: line } if line
+          # Glob fallback with progressive namespace prefix shortening.
+          # Full prefix first preserves false-positive safety for deep hierarchies.
+          all_files = Dir.glob("#{dir}/**/*.rb").sort
+          (parts.size - 1).downto(1) do |depth|
+            intermediate = parts[0...depth].map { |p| underscore(p) }.join("/")
+            all_files.each do |file|
+              next unless file.include?("/#{intermediate}/") || file.end_with?("/#{intermediate}.rb")
+              next unless first_line_matching(file, prefilter)
+              line = exact_constant_line(file, target)
+              return { file: file, line: line } if line
+            end
           end
         else
           Dir.glob("#{dir}/**/*.rb").sort.each do |file|
-            line = first_line_matching(file, pattern)
+            next unless first_line_matching(file, prefilter)
+            line = exact_constant_line(file, target)
             return { file: file, line: line } if line
           end
         end
       end
 
+      nil
+    end
+
+    # Returns the line number where +target+ (fully-qualified, e.g. "Restrictions"
+    # or "Routes::Restrictions") is defined in +file+, or nil if not found.
+    # Parses the file with Prism and tracks the scope stack so that a nested
+    # `module Restrictions` inside `module Routes` is NOT mistaken for the
+    # top-level `Restrictions` module.
+    def exact_constant_line(file, target)
+      source = File.read(file)
+      result = Prism.parse(source)
+      finder = ConstantDefinitionFinder.new(target)
+      finder.visit(result.value)
+      finder.line
+    rescue
       nil
     end
 
@@ -224,7 +266,11 @@ module PinkSpoon
       nil
     end
 
+    DIRECTIVE_RE = /^#\s*(?:rubocop:|frozen_string_literal:|typed:|encoding:|source:\/\/)/.freeze
+
     # Reads the contiguous comment block immediately above line_no (1-based).
+    # Stops at non-comment lines and at directive comments (rubocop, sorbet typed,
+    # frozen_string_literal, encoding, source://) which are never documentation.
     def read_comments(file, line_no)
       lines = File.readlines(file, chomp: true)
       block = []
@@ -233,6 +279,7 @@ module PinkSpoon
       while i >= 0
         stripped = lines[i].strip
         break unless stripped.start_with?("#")
+        break if stripped.match?(DIRECTIVE_RE)
         block.unshift(stripped.sub(/^#[ \t]?/, ""))
         i -= 1
       end
@@ -248,6 +295,20 @@ module PinkSpoon
       end
     rescue
       []
+    end
+
+    # Fetches documentation for core Ruby types (String, Integer, etc.) via the
+    # `ri` tool. Used when `find_location` returns nil because the type has no
+    # gem source (built-in C extension methods like String#tr, String#encode).
+    def extract_via_ri(type, method_name)
+      out, _err, status = Open3.capture3("ri", "--no-pager", "--format=markdown", "#{type}##{method_name}")
+      return nil unless status.success?
+      content = out.strip
+      return nil if content.empty? || content.include?("Nothing known about")
+      # Strip the "# Type#method" title — the hover panel renders its own header.
+      content.sub(/\A#[^\n]+\n+/, "").strip.then { |s| s.empty? ? nil : s }
+    rescue
+      nil
     end
 
     YARD_TAG_RE = /^@(\w+)(?:\s+(.*))?$/.freeze
@@ -288,6 +349,43 @@ module PinkSpoon
 
       result = output.join("\n").strip
       result.empty? ? nil : result
+    end
+
+    # Walks a Prism AST and records the line where +target+ is defined.
+    # Tracks the full qualified name via a scope stack, so a nested
+    # `module Restrictions` inside `module Routes` only matches
+    # "Routes::Restrictions", never bare "Restrictions".
+    class ConstantDefinitionFinder < Prism::Visitor
+      attr_reader :line
+
+      def initialize(target)
+        @target = target.delete_prefix("::")
+        @scope  = []
+        @line   = nil
+      end
+
+      def visit_module_node(node)
+        push_scope(node.constant_path.slice.delete_prefix("::"), node.location.start_line) { super }
+      end
+
+      def visit_class_node(node)
+        push_scope(node.constant_path.slice.delete_prefix("::"), node.location.start_line) { super }
+      end
+
+      def visit_constant_write_node(node)
+        fqn = (@scope + [node.name.to_s]).join("::")
+        @line ||= node.location.start_line if fqn == @target
+        super
+      end
+
+      private
+
+      def push_scope(name, start_line)
+        @scope.push(name)
+        @line ||= start_line if @scope.join("::") == @target
+        yield
+        @scope.pop
+      end
     end
   end
 end

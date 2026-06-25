@@ -36,6 +36,10 @@ module RubyLsp
       INSERT_FORMAT_SNIPPET    = 2
       INSERT_FORMAT_PLAINTEXT  = 1
 
+      # Methods universal to all Ruby objects — excluded from core-type completions
+      # so we don't flood the list with nil?, frozen?, object_id, etc.
+      OBJECT_METHODS = Object.public_instance_methods.freeze
+
       def initialize(response_builder, node_context, dispatcher, uri, resolver, rbi_index)
         @response_builder = response_builder
         @node_context     = node_context
@@ -81,7 +85,10 @@ module RubyLsp
 
         range = loc_to_range(node.message_loc || node.location)
 
-        @rbi_index.methods_for(type).each do |method_name, sig_or_def|
+        rbi_methods = @rbi_index.methods_for(type)
+        methods = rbi_methods.empty? ? core_ruby_methods_for(type) : rbi_methods
+
+        methods.each do |method_name, sig_or_def|
           @response_builder << Interface::CompletionItem.new(
             label:              method_name,
             filter_text:        method_name,
@@ -186,6 +193,18 @@ module RubyLsp
             insert_text_format: INSERT_FORMAT_SNIPPET,
           )
         end
+      end
+
+      # Returns method names for core Ruby types (String, Integer, Array, etc.)
+      # via reflection when the RBI index has no entries for the type.
+      # Excludes Object/Kernel/BasicObject methods to keep the list focused.
+      def core_ruby_methods_for(type)
+        klass = Object.const_get(type)
+        return {} unless klass.is_a?(Module)
+        (klass.public_instance_methods - OBJECT_METHODS).sort
+          .each_with_object({}) { |m, h| h[m.to_s] = nil }
+      rescue NameError, TypeError
+        {}
       end
 
       # Converts a Prism location (1-based lines) to an LSP Range (0-based).

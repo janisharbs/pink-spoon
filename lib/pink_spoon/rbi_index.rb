@@ -332,6 +332,15 @@ module PinkSpoon
         super
       end
 
+      def visit_constant_write_node(node)
+        source_comment = source_comment_at(node.location.start_line)
+        if source_comment
+          full_name = (@scope + [node.name.to_s]).join("::")
+          @const_sources[full_name] = source_comment
+        end
+        super
+      end
+
       def visit_def_node(node)
         method_name  = node.name.to_s
         sig          = @pending_sig

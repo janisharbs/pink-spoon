@@ -180,6 +180,12 @@ module RubyLsp
         return unless @doc_extractor
 
         doc = @doc_extractor.extract_for_constant(type)
+
+        if doc.nil?
+          loc = @rbi_index.const_source_for(type)
+          doc = @doc_extractor.extract_for_location(loc) if loc
+        end
+
         return unless doc
 
         @response_builder.push("**`#{type}`**\n\n#{doc}", category: :documentation)

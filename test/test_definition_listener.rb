@@ -30,7 +30,7 @@ class TestDefinitionListener < Minitest::Test
     def <<(item); @response << item; end
   end
 
-  FakeNodeContext = Struct.new(:node, :nesting) do
+  FakeNodeContext = Struct.new(:node, :nesting, :parent) do
     def instance_variable_get(key)
       key == :@nesting_nodes ? nesting : super
     end
@@ -41,6 +41,16 @@ class TestDefinitionListener < Minitest::Test
     def rbi_location_for(_, _); nil; end
     def return_type_for(_, _); nil; end
     def mixins_for(_); []; end
+  end
+
+  FakeDocExtractor = Class.new do
+    def initialize(constant_sources: {}, exact_lines: {})
+      @constant_sources = constant_sources
+      @exact_lines      = exact_lines
+    end
+
+    def find_constant_source(type)    = @constant_sources[type]
+    def exact_constant_line(file, t)  = @exact_lines[[file, t]]
   end
 
   def setup
@@ -176,9 +186,148 @@ class TestDefinitionListener < Minitest::Test
     assert_empty builder.response
   end
 
+  # -- on_constant_read_node_enter: leading constant of a :: path ------------
+
+  # Tapioca sometimes generates a `source://` comment pointing to the wrong
+  # file (e.g. pointing the Routes::Restrictions namespace file instead of the
+  # real Restrictions::CreditorRestrictor service file). The fix: verify the
+  # RBI candidate actually defines the full constant path before trusting it;
+  # if not, fall through to doc_extractor which scans the project properly.
+  def test_rejects_wrong_rbi_for_leading_constant_and_uses_doc_extractor
+    source = <<~RUBY
+      module Routes
+        class Controller
+          Restrictions::CreditorRestrictor.new
+        end
+      end
+    RUBY
+
+    tree      = Prism.parse(source).value
+    nesting   = extract_nesting(tree)
+    path_node = find_const_path_node(tree, "Restrictions::CreditorRestrictor")
+    node      = path_node.parent  # ConstantReadNode(:Restrictions)
+
+    routes_file  = "/app/routes/restrictions/index.rb"
+    correct_file = "/app/services/restrictions/creditor_restrictor.rb"
+
+    # RBI has a wrong source_location for the class — points to the namespace
+    # file rather than the actual implementation.
+    index = FakeRbiIndex.new({
+      "Restrictions::CreditorRestrictor" => { file: routes_file, line: 2 },
+    })
+
+    doc = FakeDocExtractor.new(
+      constant_sources: {
+        "Restrictions::CreditorRestrictor" => { file: correct_file, line: 3 },
+      },
+      exact_lines: {
+        # Routes file only defines Routes::Restrictions, not the class
+        [correct_file, "Restrictions::CreditorRestrictor"] => 3,
+        [correct_file, "Restrictions"]                     => 1,
+      },
+    )
+
+    builder  = FakeBuilder.new
+    ctx      = FakeNodeContext.new(node, nesting, path_node)
+    listener = make_listener(ctx, index, builder, doc)
+    listener.on_constant_read_node_enter(node)
+
+    assert_equal 1, builder.response.size
+    assert_equal "file://#{correct_file}", builder.response.first.target_uri
+  end
+
+  # When the class is defined with an inline namespace (`class Foo::Bar` rather
+  # than `module Foo; class Bar`), exact_constant_line for "Foo" returns nil.
+  # We should still navigate to the file (line 1) rather than skipping it.
+  def test_navigates_to_correct_file_when_bare_name_has_no_separate_module_declaration
+    source = <<~RUBY
+      module Routes
+        class Controller
+          Restrictions::CreditorRestrictor.new
+        end
+      end
+    RUBY
+
+    tree      = Prism.parse(source).value
+    nesting   = extract_nesting(tree)
+    path_node = find_const_path_node(tree, "Restrictions::CreditorRestrictor")
+    node      = path_node.parent  # ConstantReadNode(:Restrictions)
+
+    correct_file = "/app/services/restrictions/creditor_restrictor.rb"
+
+    index = FakeRbiIndex.new({})
+
+    doc = FakeDocExtractor.new(
+      constant_sources: {
+        "Restrictions::CreditorRestrictor" => { file: correct_file, line: 1 },
+      },
+      exact_lines: {
+        # File defines the full path but not a standalone `module Restrictions`
+        # (inline namespace: `class Restrictions::CreditorRestrictor`)
+        [correct_file, "Restrictions::CreditorRestrictor"] => 1,
+      },
+    )
+
+    builder  = FakeBuilder.new
+    ctx      = FakeNodeContext.new(node, nesting, path_node)
+    listener = make_listener(ctx, index, builder, doc)
+    listener.on_constant_read_node_enter(node)
+
+    assert_equal 1, builder.response.size
+    assert_equal "file://#{correct_file}", builder.response.first.target_uri
+  end
+
+  # When Routes::Restrictions exists but Routes::Restrictions::CreditorRestrictor
+  # does not, the successor filter should skip Routes::Restrictions as a candidate
+  # for the bare `Restrictions` name and prefer the top-level Restrictions module.
+  def test_successor_filter_skips_namespace_that_lacks_the_child_constant
+    source = <<~RUBY
+      module Routes
+        class Controller
+          Restrictions::CreditorRestrictor.new
+        end
+      end
+    RUBY
+
+    tree      = Prism.parse(source).value
+    nesting   = extract_nesting(tree)
+    path_node = find_const_path_node(tree, "Restrictions::CreditorRestrictor")
+    node      = path_node.parent  # ConstantReadNode(:Restrictions)
+
+    routes_file  = "/app/routes/restrictions/index.rb"
+    correct_file = "/app/services/restrictions/creditor_restrictor.rb"
+
+    # RBI knows about Routes::Restrictions and the class, but points the class
+    # to the wrong file. Nothing known about Routes::Restrictions::CreditorRestrictor.
+    index = FakeRbiIndex.new({
+      "Routes::Restrictions"             => { file: routes_file, line: 1 },
+      "Restrictions::CreditorRestrictor" => { file: routes_file, line: 2 },
+    })
+
+    doc = FakeDocExtractor.new(
+      constant_sources: {
+        "Restrictions::CreditorRestrictor" => { file: correct_file, line: 3 },
+        "Restrictions"                     => { file: correct_file, line: 1 },
+      },
+      exact_lines: {
+        [routes_file,  "Routes::Restrictions"]             => 1,
+        [correct_file, "Restrictions::CreditorRestrictor"] => 3,
+        [correct_file, "Restrictions"]                     => 1,
+      },
+    )
+
+    builder  = FakeBuilder.new
+    ctx      = FakeNodeContext.new(node, nesting, path_node)
+    listener = make_listener(ctx, index, builder, doc)
+    listener.on_constant_read_node_enter(node)
+
+    assert_equal 1, builder.response.size
+    assert_equal "file://#{correct_file}", builder.response.first.target_uri
+  end
+
   private
 
-  def make_listener(ctx, index, builder = FakeBuilder.new)
+  def make_listener(ctx, index, builder = FakeBuilder.new, doc_extractor = nil)
     RubyLsp::PinkSpoon::DefinitionListener.new(
       builder,
       "file:///fake_uri",
@@ -186,6 +335,7 @@ class TestDefinitionListener < Minitest::Test
       @dispatcher,
       @resolver,
       index,
+      doc_extractor,
     )
   end
 
@@ -211,6 +361,20 @@ class TestDefinitionListener < Minitest::Test
     walk = lambda do |node|
       return unless node.is_a?(Prism::Node)
       if node.is_a?(Prism::ConstantReadNode) && node.name.to_s == name
+        found = node
+        return
+      end
+      node.child_nodes.compact.each { |c| walk.call(c) }
+    end
+    walk.call(tree)
+    found
+  end
+
+  def find_const_path_node(tree, slice)
+    found = nil
+    walk = lambda do |node|
+      return unless node.is_a?(Prism::Node)
+      if node.is_a?(Prism::ConstantPathNode) && node.slice.delete_prefix("::") == slice
         found = node
         return
       end

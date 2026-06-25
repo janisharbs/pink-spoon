@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.1.4] - 2026-06-19
+
+### Fixed
+
+- **Go-to-def for bare constants no longer lands in the wrong namespace** — hovering `Restrictions` in `Restrictions::CreditorRestrictor.new(...)` could navigate to `app/routes/restrictions/index.rb` (which defines `module Routes { module Restrictions }`) instead of `app/services/restrictions/creditor_restrictor.rb` (which defines `module Restrictions`). A line-by-line regex cannot distinguish a top-level `module Restrictions` from one nested inside `module Routes` — only a full parse can. Project files are now scanned with a `ConstantDefinitionFinder` Prism visitor that tracks the scope stack and matches only when the fully-qualified name equals the target.
+
+- **Completion for core Ruby methods like `String#tr`, `String#encode`** — when the receiver resolves to a core Ruby type (String, Integer, Array, etc.) but the RBI index has no entries for it, `CompletionListener` now falls back to Ruby reflection (`klass.public_instance_methods`). Object/Kernel/BasicObject methods are subtracted so the list stays focused on the type's own interface. String offers ~131 methods, Array ~135.
+
+- **Hover for core Ruby methods like `String#tr`, `String#encode`** — chained calls through core types (e.g. `input.to_s.tr(...).encode(...)`) produced no hover because two things broke in sequence: `follow_chain` returned nil for `to_s` on an unknown receiver (collapsing the whole chain), and even when the type was resolved as `"String"`, `DocExtractor#extract` found no source because built-in types have no gem on disk. `follow_chain` now returns `"String"` for `to_s`, `to_str`, and `inspect` on any receiver, and falls back to a known-correct return type for common `String` self-returning methods (`tr`, `encode`, `gsub`, `strip`, etc.) when the RBI index has no entry. `DocExtractor#extract` now falls back to `ri --format=markdown` when `find_location` returns nil, covering all core Ruby built-in methods.
+
+- **Constant hover and go-to-def for project constants in parent-level files** — `DocExtractor#find_constant_location` previously required the file path to contain the full intermediate namespace (`feature_flags/constants/features`) derived from the constant's qualified name. This caused constants like `FeatureFlags::Constants::Features::GB_BACS_RBS_NON_SWEEPS_PAIN_TRANSFORMER_ENABLED` to go unresolved because they live in `lib/feature_flags/constants.rb`, not `lib/feature_flags/constants/features/*.rb`. The glob fallback now iterates progressively shorter namespace prefixes — trying the full path first (preserving false-positive safety for deep hierarchies like `Nexus::Gb::Bacs::...`), then shortening until a matching file is found.
+
+- **Constant hover for gem constants defined via `T.let` in tapioca RBIs** — `RbiVisitor#visit_constant_write_node` was writing to `@const_locations` (an uninitialised ivar, nil at call time), causing a `NoMethodError` that was silently rescued in `parse_file`, which skipped the entire RBI file. The write now correctly targets `@const_sources`, which `parse_file` reads and propagates into `RbiIndex#@const_locations`. Go-to-def and hover for constants like `FeatureFlags::GB_BACS_... = T.let(...)` in tapioca-generated RBIs now work via the existing `const_source_for` path.
+
+- **Rubocop directives no longer appear as hover documentation** — `read_comments` walked upward from a constant and included every `#`-prefixed line. A `# rubocop:enable Layout/LineLength` comment immediately above a constant was surfaced as its documentation. The upward walk now stops at directive comments matching `rubocop:`, `frozen_string_literal:`, `typed:`, `encoding:`, and `source://`.
+
+### Added
+
+- **`DocExtractor#extract_for_location`** — new public method that accepts an already-resolved `{ file:, line: }` hash and extracts YARD comments (or the declaration line as a code block) directly, bypassing the gem-hint heuristic. Used as a fallback in `HoverListener#serve_constant_hover` when `extract_for_constant` cannot locate the constant via file scanning.
+
+- **RBI source-comment fallback for constant hover** — `HoverListener#serve_constant_hover` now chains through `RbiIndex#const_source_for` when the doc extractor's file scan returns nil. The resolved gem source location is passed to `DocExtractor#extract_for_location`, so hover picks up YARD comments (or the declaration line) from the real gem source for constants that exist only in tapioca RBIs.
+
 ## [0.1.3] - 2026-06-08
 
 ### Fixed

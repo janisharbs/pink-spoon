@@ -18,6 +18,24 @@ module PinkSpoon
   class ConstantResolver
     PASSTHROUGH_METHODS = %w[freeze dup clone tap then yield_self].freeze
 
+    # These always return String regardless of receiver type.
+    UNIVERSAL_STRING_METHODS = %w[to_s to_str inspect].freeze
+
+    # String methods that return String when called on a String receiver.
+    # Used as a fallback when no RBI data is available for the core library.
+    STRING_SELF_RETURNING_METHODS = %w[
+      tr tr_s encode force_encoding b
+      gsub sub gsub! sub!
+      strip lstrip rstrip strip! lstrip! rstrip!
+      chomp chop chomp! chop!
+      upcase downcase swapcase capitalize
+      upcase! downcase! swapcase! capitalize!
+      reverse reverse! squeeze delete scrub
+      unicode_normalize unicode_normalize!
+      replace insert prepend center ljust rjust
+      slice [] + * %
+    ].freeze
+
     RSPEC_EXAMPLE_GROUP_METHODS = %w[
       it example specify
       context describe
@@ -250,11 +268,19 @@ module PinkSpoon
 
     def follow_chain(type, method_name)
       return type if PASSTHROUGH_METHODS.include?(method_name)
+      return "String" if UNIVERSAL_STRING_METHODS.include?(method_name)
       return nil unless type
 
       clean = unwrap_sorbet_wrapper(type)
-      ret   = @rbi_index.return_type_for(clean, method_name)&.delete_prefix("::")
-      ret ? unwrap_sorbet_wrapper(ret) : nil
+      # Strip generic parameters before RBI lookup: T::Array[Account] → T::Array
+      base  = clean.sub(/\[.*\]\z/, "")
+      ret   = @rbi_index.return_type_for(base, method_name)&.delete_prefix("::")
+      return unwrap_sorbet_wrapper(ret) if ret
+
+      # Fall back to known String method return types when RBI data is absent.
+      return base if base == "String" && STRING_SELF_RETURNING_METHODS.include?(method_name)
+
+      nil
     end
 
     def unwrap_sorbet_wrapper(type)
